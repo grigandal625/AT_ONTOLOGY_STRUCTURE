@@ -26,7 +26,7 @@
 
 1. загружает отсутствующие стандартные модели в общую `ontology`-БД (`at_ontology.model_definitions.load_standard_models_if_missing()` — можно переиспользовать в любом компоненте, зависящем от `at-ontology`);
 2. создаёт настройки совместимости по умолчанию для стандартной модели курса (`OntologyModelSettings` в `default`-БД);
-3. создаёт временного суперпользователя `admin` / `1=qpALzm` (если его нет).
+3. создаёт суперпользователя Django по `DJANGO_SUPERUSER_*` (`createsuperuser --no-input`); если переменные не заданы — fallback-создаёт временного суперпользователя `admin` / `1=qpALzm` (если его нет).
 
 Ручная загрузка модели (при необходимости) выполняется командой `load_ontology_model` из `AT-ONTOLOGY` с путём к YAML из установленного пакета `at_ontology.model_definitions`.
 
