@@ -82,6 +82,10 @@ async def main_with_django(args: dict | None = None):
 if __name__ == "__main__":
     management.call_command("migrate", database="default", interactive=False)
     management.call_command("migrate", database="ontology", interactive=False)
+    try:
+        management.call_command("createsuperuser", "--no-input")
+    except management.base.CommandError:
+        pass
     from at_ontology_structure.core.startup import prepare_environment
 
     prepare_environment()
