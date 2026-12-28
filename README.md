@@ -36,6 +36,7 @@
 poetry install
 cp .env.sample .env
 poetry run python -m at_ontology_structure
+poetry run python -m at_ontology_structure call_command <command> [args]   # Django management-команда без запуска сервера
 poetry run python manage.py test
 pre-commit run --all-files
 poetry build
