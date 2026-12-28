@@ -1,4 +1,9 @@
 from at_ontology.apps.ontology.models import Ontology
+from at_ontology.apps.ontology_model.family import (
+    find_relationship_type_in_family,
+)
+from at_ontology.apps.ontology_model.family import find_vertex_type_in_family
+from at_ontology.apps.ontology_model.family import model_family_ids
 from at_ontology.apps.ontology_model.models import DataType
 from at_ontology.apps.ontology_model.models import OntologyModel
 from at_ontology.apps.ontology_model.models import RelationshipType
@@ -60,9 +65,11 @@ async def get_property_names_with_ancestors(type_obj) -> set[str]:
 
 
 async def get_type_property_names(ontology_model: OntologyModel, type_name: str) -> list[str]:
-    type_obj = await VertexType.objects.filter(ontology_model=ontology_model, name=type_name).afirst()
+    type_obj = await find_vertex_type_in_family(ontology_model.id, type_name)
     if type_obj is None:
-        type_obj = await RelationshipType.objects.filter(ontology_model=ontology_model, name=type_name).afirst()
+        type_obj = await find_relationship_type_in_family(
+            ontology_model.id, type_name
+        )
     if type_obj is None:
         return []
     return sorted(await get_property_names_with_ancestors(type_obj))
@@ -71,9 +78,11 @@ async def get_type_property_names(ontology_model: OntologyModel, type_name: str)
 async def _check_properties(ontology_model: OntologyModel, type_name: str, property_names, errors: list[str]):
     if not property_names:
         return
-    type_obj = await VertexType.objects.filter(ontology_model=ontology_model, name=type_name).afirst()
+    type_obj = await find_vertex_type_in_family(ontology_model.id, type_name)
     if type_obj is None:
-        type_obj = await RelationshipType.objects.filter(ontology_model=ontology_model, name=type_name).afirst()
+        type_obj = await find_relationship_type_in_family(
+            ontology_model.id, type_name
+        )
     if type_obj is None:
         return
     available = await get_property_names_with_ancestors(type_obj)
@@ -85,6 +94,7 @@ async def _check_properties(ontology_model: OntologyModel, type_name: str, prope
 async def get_model_compatibility_errors(ontology_model: OntologyModel) -> list[str]:
     errors: list[str] = []
     settings = await get_effective_settings(ontology_model.name)
+    family_ids = await model_family_ids(ontology_model.id)
 
     required_vertex_types = list(
         dict.fromkeys(
@@ -93,7 +103,7 @@ async def get_model_compatibility_errors(ontology_model: OntologyModel) -> list[
     )
     found_vertex_types = set()
     async for name in VertexType.objects.filter(
-        ontology_model=ontology_model, name__in=required_vertex_types
+        ontology_model_id__in=family_ids, name__in=required_vertex_types
     ).values_list("name", flat=True):
         found_vertex_types.add(name)
     for type_name in required_vertex_types:
@@ -107,7 +117,7 @@ async def get_model_compatibility_errors(ontology_model: OntologyModel) -> list[
     )
     found_relationship_types = set()
     async for name in RelationshipType.objects.filter(
-        ontology_model=ontology_model, name__in=required_relationship_types
+        ontology_model_id__in=family_ids, name__in=required_relationship_types
     ).values_list("name", flat=True):
         found_relationship_types.add(name)
     for type_name in required_relationship_types:
@@ -116,7 +126,7 @@ async def get_model_compatibility_errors(ontology_model: OntologyModel) -> list[
 
     found_data_types = set()
     async for name in DataType.objects.filter(
-        ontology_model=ontology_model, name__in=REQUIRED_DATA_TYPES
+        ontology_model_id__in=family_ids, name__in=REQUIRED_DATA_TYPES
     ).values_list("name", flat=True):
         found_data_types.add(name)
     for type_name in REQUIRED_DATA_TYPES:

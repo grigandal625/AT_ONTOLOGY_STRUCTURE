@@ -10,6 +10,16 @@ from rest_framework.exceptions import ValidationError
 from at_ontology.apps.ontology.models import Ontology
 from at_ontology.apps.ontology.models import Relationship
 from at_ontology.apps.ontology.models import Vertex
+from at_ontology.apps.ontology_model.family import (
+    find_relationship_type_in_family,
+)
+from at_ontology.apps.ontology_model.family import find_vertex_type_in_family
+from at_ontology.apps.ontology_model.family import (
+    get_family_relationship_type_names,
+)
+from at_ontology.apps.ontology_model.family import get_family_vertex_type_names
+from at_ontology.apps.ontology_model.family import model_importer_family_ids
+from at_ontology.apps.ontology_model.family import ontology_model_ids
 from at_ontology.apps.ontology_model.models import OntologyModel
 from at_ontology.apps.ontology_model.models import RelationshipType
 from at_ontology.apps.ontology_model.models import VertexType
@@ -29,6 +39,36 @@ from at_ontology_structure.apps.course_structure.exceptions import Conflict
 
 def _tree_type_names(settings: dict) -> set[str]:
     return {settings[VERTEX_ROLE_SETTINGS_KEYS[code]] for code in CourseElementType}
+
+
+async def _resolve_tree_type_ids(
+    ontology_model: OntologyModel, settings: dict
+) -> set:
+    type_ids = set()
+    for type_name in _tree_type_names(settings):
+        vertex_type = await find_vertex_type_in_family(
+            ontology_model.id, type_name
+        )
+        if vertex_type is not None:
+            type_ids.add(vertex_type.id)
+    return type_ids
+
+
+def _type_code_by_type_id(types_by_code: dict) -> dict:
+    return {
+        vertex_type.id: code for code, vertex_type in types_by_code.items()
+    }
+
+
+async def _ontologies_for_models(models: list[OntologyModel]):
+    allowed_model_ids = set()
+    for model in models:
+        allowed_model_ids |= await model_importer_family_ids(model.id)
+    return (
+        Ontology.objects.filter(imports__id__in=allowed_model_ids)
+        .distinct()
+        .order_by("name")
+    )
 
 
 def _type_code_for_name(settings: dict, type_name: str) -> CourseElementType:
@@ -55,12 +95,18 @@ async def serialize_ontology(ontology: Ontology, *, ontology_model_id=None, with
         ontology_model = await find_course_model_for_ontology(ontology)
         if ontology_model is not None:
             settings = await get_effective_settings(ontology_model.name)
-            type_names = _tree_type_names(settings)
+            type_ids = await _resolve_tree_type_ids(ontology_model, settings)
+            result["elements_count"] = await Vertex.objects.filter(
+                ontology=ontology, type_id__in=type_ids
+            ).acount()
         else:
             type_names = set(TYPE_TO_VERTEX_NAME.values())
-        result["elements_count"] = await Vertex.objects.filter(
-            ontology=ontology, type__name__in=type_names
-        ).acount()
+            family_ids = await ontology_model_ids(ontology.id)
+            result["elements_count"] = await Vertex.objects.filter(
+                ontology=ontology,
+                type__ontology_model_id__in=family_ids,
+                type__name__in=type_names,
+            ).acount()
     if ontology_model_id is not None:
         result["ontology_model_id"] = str(ontology_model_id)
     return result
@@ -122,7 +168,7 @@ async def get_ontology_querysets(user_id: int | None, model_ids=None, model_name
     models = await _resolve_filter_models(model_ids=model_ids, model_names=model_names)
     if not models:
         return Ontology.objects.none(), Ontology.objects.none()
-    base = Ontology.objects.filter(imports__in=models).distinct().order_by("name")
+    base = await _ontologies_for_models(models)
     public = base.filter(user_id__isnull=True)
     personal = base.filter(user_id=user_id) if user_id is not None else Ontology.objects.none()
     return public, personal
@@ -149,10 +195,10 @@ async def get_accessible_element_queryset(ontology_id, user_id: int | None):
     _check_read_access(ontology, user_id)
     ontology_model = await _get_course_model(ontology)
     settings = await get_effective_settings(ontology_model.name)
+    type_ids = await _resolve_tree_type_ids(ontology_model, settings)
     return Vertex.objects.filter(
         ontology=ontology,
-        type__ontology_model=ontology_model,
-        type__name__in=_tree_type_names(settings),
+        type_id__in=type_ids,
     ).select_related("type", "type__ontology_model", "ontology")
 
 
@@ -160,7 +206,7 @@ async def list_ontologies_data(user_id: int | None, model_ids=None, model_names=
     models = await _resolve_filter_models(model_ids=model_ids, model_names=model_names)
     if not models:
         return {"public": [], "personal": []}
-    base = Ontology.objects.filter(imports__in=models).distinct().order_by("name")
+    base = await _ontologies_for_models(models)
     public = []
     async for ontology in base.filter(user_id__isnull=True):
         public.append(await serialize_ontology(ontology, with_elements_count=True))
@@ -265,23 +311,25 @@ async def _course_types(
     type_names_by_code = {
         code: settings[VERTEX_ROLE_SETTINGS_KEYS[code]] for code in CourseElementType
     }
-    types_by_name = {}
-    async for vertex_type in VertexType.objects.filter(
-        ontology_model=ontology_model, name__in=set(type_names_by_code.values())
-    ):
-        types_by_name[vertex_type.name] = vertex_type
     types_by_code = {}
     for code, type_name in type_names_by_code.items():
-        vertex_type = types_by_name.get(type_name)
+        vertex_type = await find_vertex_type_in_family(
+            ontology_model.id, type_name
+        )
         if vertex_type is None:
-            raise Conflict(f"В модели онтологии отсутствует тип вершины: {type_name}")
+            raise Conflict(
+                "В модели онтологии или её импортах отсутствует тип вершины: "
+                f"{type_name}"
+            )
         types_by_code[code] = vertex_type
 
-    hierarchy_type = await RelationshipType.objects.filter(
-        ontology_model=ontology_model, name=settings["hierarchy_relationship_type_name"]
-    ).afirst()
+    hierarchy_type = await find_relationship_type_in_family(
+        ontology_model.id, settings["hierarchy_relationship_type_name"]
+    )
     if hierarchy_type is None:
-        raise Conflict("В модели онтологии отсутствует тип иерархической связи")
+        raise Conflict(
+            "В модели онтологии или её импортах отсутствует тип иерархической связи"
+        )
     return types_by_code, hierarchy_type, settings
 
 
@@ -298,12 +346,12 @@ async def _get_element_or_404(ontology: Ontology, element_id, ontology_model: On
     except (ValueError, AttributeError, TypeError) as exc:
         raise NotFound("Элемент не найден") from exc
     settings = await get_effective_settings(ontology_model.name)
+    type_ids = await _resolve_tree_type_ids(ontology_model, settings)
     element = (
         await Vertex.objects.filter(
             ontology=ontology,
             pk=looked_up_id,
-            type__ontology_model=ontology_model,
-            type__name__in=_tree_type_names(settings),
+            type_id__in=type_ids,
         )
         .select_related("type", "type__ontology_model", "ontology")
         .afirst()
@@ -359,15 +407,12 @@ def _vertex_sort_key(vertex: Vertex) -> tuple:
 
 
 async def _build_course_tree(ontology: Ontology, ontology_model: OntologyModel) -> list[dict]:
-    _, hierarchy_type, settings = await _course_types(ontology_model)
-    allowed_names = _tree_type_names(settings)
-    type_name_to_code = {
-        type_name: _type_code_for_name(settings, type_name) for type_name in allowed_names
-    }
+    types_by_code, hierarchy_type, settings = await _course_types(ontology_model)
+    type_id_to_code = _type_code_by_type_id(types_by_code)
     vertices = [
         vertex
         async for vertex in Vertex.objects.filter(
-            ontology=ontology, type__ontology_model=ontology_model, type__name__in=allowed_names
+            ontology=ontology, type_id__in=set(type_id_to_code)
         ).select_related("type")
     ]
     vertices_by_id = {vertex.pk: vertex for vertex in vertices}
@@ -407,16 +452,16 @@ async def _build_course_tree(ontology: Ontology, ontology_model: OntologyModel) 
         elif vertex_id in structural_warnings:
             warning = structural_warnings[vertex_id]
         else:
-            child_type = type_name_to_code[vertex.type.name]
+            child_type = type_id_to_code[vertex.type_id]
             parent_type = (
-                type_name_to_code[vertices_by_id[parent_id].type.name]
+                type_id_to_code[vertices_by_id[parent_id].type_id]
                 if parent_id is not None
                 else None
             )
             warning = hierarchy_warning(parent_type, child_type)
         node = _node_dict_from_vertex(
             vertex,
-            type_code=type_name_to_code[vertex.type.name],
+            type_code=type_id_to_code[vertex.type_id],
             parent_id=str(parent_id) if parent_id is not None else None,
             warning=warning,
         )
@@ -534,11 +579,14 @@ async def update_element(ontology_id: str, element_id: str, data: dict, user_id:
     _check_write_access(ontology, user_id)
     ontology_model = await _get_course_model(ontology)
     types_by_code, hierarchy_type, settings = await _course_types(ontology_model)
+    type_id_to_code = _type_code_by_type_id(types_by_code)
     element = await _get_element_or_404(ontology, element_id, ontology_model)
 
     data = data or {}
     update_fields = []
-    current_type_code = _type_code_for_name(settings, element.type.name)
+    current_type_code = type_id_to_code.get(element.type_id)
+    if current_type_code is None:
+        raise Conflict(f"Тип вершины {element.type.name} не настроен как элемент курса")
     if "type" in data:
         type_code = _parse_element_type(data["type"])
         element.type = types_by_code[type_code]
@@ -567,7 +615,7 @@ async def update_element(ontology_id: str, element_id: str, data: dict, user_id:
 
     parent = await _parent_vertex(ontology, element, hierarchy_type)
     parent_type = (
-        _type_code_for_name(settings, parent.type.name) if parent is not None else None
+        type_id_to_code.get(parent.type_id) if parent is not None else None
     )
     warning = hierarchy_warning(parent_type, current_type_code)
     return _node_dict_from_vertex(
@@ -592,7 +640,8 @@ async def move_element(ontology_id: str, element_id: str, parent_id: str | None,
     ontology = await _get_ontology_or_404(ontology_id)
     _check_write_access(ontology, user_id)
     ontology_model = await _get_course_model(ontology)
-    _, hierarchy_type, settings = await _course_types(ontology_model)
+    types_by_code, hierarchy_type, settings = await _course_types(ontology_model)
+    type_id_to_code = _type_code_by_type_id(types_by_code)
     element = await _get_element_or_404(ontology, element_id, ontology_model)
 
     parent = None
@@ -620,15 +669,16 @@ async def move_element(ontology_id: str, element_id: str, parent_id: str | None,
             ontology=ontology, type=hierarchy_type, target=element
         ).adelete()
 
+    element_type = type_id_to_code.get(element.type_id)
+    if element_type is None:
+        raise Conflict(f"Тип вершины {element.type.name} не настроен как элемент курса")
     parent_type = (
-        _type_code_for_name(settings, parent.type.name) if parent is not None else None
+        type_id_to_code.get(parent.type_id) if parent is not None else None
     )
-    warning = hierarchy_warning(
-        parent_type, _type_code_for_name(settings, element.type.name)
-    )
+    warning = hierarchy_warning(parent_type, element_type)
     return _node_dict_from_vertex(
         element,
-        type_code=_type_code_for_name(settings, element.type.name),
+        type_code=element_type,
         parent_id=str(parent.pk) if parent is not None else None,
         warning=warning,
     )
@@ -649,12 +699,15 @@ async def get_element_by_id(element_id):
 async def serialize_element_for_api(
     ontology: Ontology, ontology_model: OntologyModel, element: Vertex
 ) -> dict:
-    _, hierarchy_type, settings = await _course_types(ontology_model)
+    types_by_code, hierarchy_type, settings = await _course_types(ontology_model)
+    type_id_to_code = _type_code_by_type_id(types_by_code)
     parent = await _parent_vertex(ontology, element, hierarchy_type)
     parent_type = (
-        _type_code_for_name(settings, parent.type.name) if parent is not None else None
+        type_id_to_code.get(parent.type_id) if parent is not None else None
     )
-    element_type = _type_code_for_name(settings, element.type.name)
+    element_type = type_id_to_code.get(element.type_id)
+    if element_type is None:
+        raise Conflict(f"Тип вершины {element.type.name} не настроен как элемент курса")
     warning = hierarchy_warning(parent_type, element_type)
     return _node_dict_from_vertex(
         element,
@@ -665,7 +718,9 @@ async def serialize_element_for_api(
 
 
 async def serialize_element_instance(element: Vertex) -> dict:
-    return await serialize_element_for_api(element.ontology, element.type.ontology_model, element)
+    ontology = await Ontology.objects.aget(pk=element.ontology_id)
+    ontology_model = await _get_course_model(ontology)
+    return await serialize_element_for_api(ontology, ontology_model, element)
 
 
 async def _get_ontology_model_or_404(ontology_model_id) -> OntologyModel:
@@ -681,33 +736,23 @@ async def _get_ontology_model_or_404(ontology_model_id) -> OntologyModel:
 
 async def get_model_vertex_type_names(ontology_model_id) -> list[str]:
     ontology_model = await _get_ontology_model_or_404(ontology_model_id)
-    return sorted(
-        [
-            name
-            async for name in VertexType.objects.filter(ontology_model=ontology_model).values_list(
-                "name", flat=True
-            )
-        ]
-    )
+    return await get_family_vertex_type_names(ontology_model.id)
 
 
 async def get_model_relationship_type_names(ontology_model_id) -> list[str]:
     ontology_model = await _get_ontology_model_or_404(ontology_model_id)
-    return sorted(
-        [
-            name
-            async for name in RelationshipType.objects.filter(ontology_model=ontology_model).values_list(
-                "name", flat=True
-            )
-        ]
-    )
+    return await get_family_relationship_type_names(ontology_model.id)
 
 
 async def get_model_type_property_names(ontology_model_id, type_name: str) -> list[str]:
     ontology_model = await _get_ontology_model_or_404(ontology_model_id)
-    type_obj = await VertexType.objects.filter(ontology_model=ontology_model, name=type_name).afirst()
+    type_obj = await find_vertex_type_in_family(
+        ontology_model.id, type_name
+    )
     if type_obj is None:
-        type_obj = await RelationshipType.objects.filter(ontology_model=ontology_model, name=type_name).afirst()
+        type_obj = await find_relationship_type_in_family(
+            ontology_model.id, type_name
+        )
     if type_obj is None:
         raise NotFound("Тип не найден")
     return sorted(await get_property_names_with_ancestors(type_obj))
